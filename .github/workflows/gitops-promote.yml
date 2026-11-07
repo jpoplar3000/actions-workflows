@@ -1,0 +1,137 @@
+# Reusable: promote a released app through GitOps. Instead of deploying,
+# open a pull request in the GitOps repo that pins the app's chart to the
+# release tag and its image to the published digest. Merging the PR is the
+# deployment: Argo CD syncs it. CI never holds cluster credentials.
+#
+# Expects the GitOps layout used by platform-infra:
+#   gitops/clusters/<cluster>/apps/<app>.yaml     -> .chart.revision
+#   gitops/clusters/<cluster>/values/<app>.yaml   -> .image.digest
+#
+# Auth is a GitHub App installed on the GitOps repo with Contents and Pull
+# requests write access; the token it mints is short-lived and repo-scoped.
+name: gitops-promote
+
+on:
+  workflow_call:
+    inputs:
+      app:
+        description: App name (file name under apps/ and values/).
+        type: string
+        required: true
+      revision:
+        description: Chart revision to deploy, usually the release tag (e.g. v1.2.3).
+        type: string
+        required: true
+      digest:
+        description: Image digest to deploy (sha256:...).
+        type: string
+        required: true
+      clusters:
+        description: Space-separated clusters to promote to.
+        type: string
+        default: kind gke
+      gitops-repo:
+        description: GitOps repository (owner/name).
+        type: string
+        required: true
+      app-client-id:
+        description: Client ID of the GitHub App that opens the PR.
+        type: string
+        required: true
+    secrets:
+      app-private-key:
+        description: Private key of that GitHub App.
+        required: true
+    outputs:
+      pr-url:
+        description: URL of the promotion pull request.
+        value: ${{ jobs.promote.outputs.pr-url }}
+
+permissions:
+  contents: read
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    outputs:
+      pr-url: ${{ steps.pr.outputs.url }}
+    steps:
+      - name: Validate inputs
+        id: repo
+        env:
+          APP: ${{ inputs.app }}
+          REVISION: ${{ inputs.revision }}
+          DIGEST: ${{ inputs.digest }}
+          GITOPS_REPO: ${{ inputs.gitops-repo }}
+        run: |
+          [[ "$APP" =~ ^[a-z0-9-]+$ ]] || { echo "invalid app: $APP"; exit 1; }
+          [[ "$REVISION" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "invalid revision: $REVISION"; exit 1; }
+          [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]] || { echo "invalid digest: $DIGEST"; exit 1; }
+          [[ "$GITOPS_REPO" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || { echo "invalid repo: $GITOPS_REPO"; exit 1; }
+          echo "owner=${GITOPS_REPO%%/*}" >> "$GITHUB_OUTPUT"
+          echo "name=${GITOPS_REPO#*/}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        id: token
+        with:
+          client-id: ${{ inputs.app-client-id }}
+          private-key: ${{ secrets.app-private-key }}
+          owner: ${{ steps.repo.outputs.owner }}
+          repositories: ${{ steps.repo.outputs.name }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.gitops-repo }}
+          token: ${{ steps.token.outputs.token }}
+          persist-credentials: false
+
+      - name: Pin revision and digest
+        env:
+          APP: ${{ inputs.app }}
+          REVISION: ${{ inputs.revision }}
+          DIGEST: ${{ inputs.digest }}
+          CLUSTERS: ${{ inputs.clusters }}
+        run: |
+          for cluster in $CLUSTERS; do
+            app_file="gitops/clusters/$cluster/apps/$APP.yaml"
+            values_file="gitops/clusters/$cluster/values/$APP.yaml"
+            [[ -f "$app_file" ]] || { echo "missing $app_file"; exit 1; }
+            touch "$values_file"
+            yq -i '.chart.revision = strenv(REVISION)' "$app_file"
+            yq -i '.image.digest = strenv(DIGEST)' "$values_file"
+          done
+          git diff --stat
+
+      - name: Open pull request
+        id: pr
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          GITOPS_REPO: ${{ inputs.gitops-repo }}
+          APP: ${{ inputs.app }}
+          REVISION: ${{ inputs.revision }}
+          DIGEST: ${{ inputs.digest }}
+          CLUSTERS: ${{ inputs.clusters }}
+          SOURCE_RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if git diff --quiet; then
+            echo "Already at $REVISION; nothing to promote."
+            exit 0
+          fi
+          branch="promote/$APP-$REVISION"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+          git commit -am "deploy: $APP $REVISION"
+          git push --force "https://x-access-token:${GH_TOKEN}@github.com/${GITOPS_REPO}.git" "HEAD:refs/heads/$branch"
+          body="Promotes **$APP** to \`$REVISION\` on: $CLUSTERS
+
+          - Chart revision: \`$REVISION\`
+          - Image digest: \`$DIGEST\`
+
+          Merging this PR deploys it (Argo CD syncs main). Opened by $SOURCE_RUN"
+          url="$(gh pr create --repo "$GITOPS_REPO" --head "$branch" --base main \
+            --title "deploy: $APP $REVISION" --body "$body")"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          echo "Opened $url" >> "$GITHUB_STEP_SUMMARY"
